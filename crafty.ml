@@ -152,9 +152,9 @@ let () =
                 print_only := Some s ;
                 Arg.current := next)) in
     let manual text = Arg.Unit (fun () -> print_string text ; exit 0) in
-    (* The introduction describes the options: *)
     let help () =
-        print_string ("Usage: "^ synopsis ^"\n\n"^ Man.introduction) ;
+        Printf.printf "Usage: %s\n\
+                       Options: crafty --cliref\n\n%s" synopsis Man.introduction ;
         exit 0 in
     let set_prog name text =
         if !prog <> None then die "Only one program, please" ;
@@ -254,9 +254,8 @@ let () =
             " print the reference of the crafty language, and exit" ;
         "--examples", manual Man.examples,
             " print examples of crafty programs, and exit" ;
-        "--cliref", Arg.Unit (fun () ->
-                print_string (Arg.usage_string !specs usage) ; exit 0),
-            " print every option, and exit" ;
+        "--cliref", manual Man.cli_reference,
+            " print the reference of every option, and exit" ;
         "-help", Arg.Unit help, " print this help and an introduction to crafty" ;
         "--help", Arg.Unit help, " same as -help" ;
         "--", Arg.Rest (program_or_arg ~stop:false),

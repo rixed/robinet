@@ -291,10 +291,10 @@ robinet: robinet.opt
 crafty.opt: $(XARCHIVE) crafty.cmx
 	$(OCAMLOPT) -o $@ -I . -linkpkg -package "$(REQUIRES)" $(OCAMLOPTFLAGS) $^
 
-# The sections of docs/crafty.md, for `crafty --help', `--reference' and
-# `--examples': rendered by pandoc to markdown fit for a terminal (tables
-# wrapped to 80 columns), each into a {crafty_manual|...|crafty_manual} string
-# named after the last word of its title. The result is committed, with the
+# The sections of docs/crafty.md, for `crafty --help', `--reference',
+# `--examples' and `--cliref': rendered by pandoc to markdown fit for a terminal
+# (tables wrapped to 80 columns), each into a {crafty_manual|...|crafty_manual}
+# string named after its title ("4. CLI reference" -> cli_reference). The result is committed, with the
 # md5 of the manual it was made from: when the manual is unchanged, whatever
 # the dates of the files, nothing is regenerated and pandoc is not needed.
 CRAFTY_MANUAL_PANDOC = pandoc -f gfm --columns=80 \
@@ -317,7 +317,8 @@ crafty_manual.ml: docs/crafty.md
 	   BEGIN { print "(* Generated from docs/crafty.md (md5 " sum ") by the Makefile. Do not edit. *)" } \
 	   /^## / { \
 	     if (name) print "|crafty_manual}\n" ; \
-	     sub(/ *\{#.*\}$$/, "") ; name = tolower($$NF) ; \
+	     sub(/ *\{#.*\}$$/, "") ; sub(/^## *[0-9.]* */, "") ; \
+	     name = tolower($$0) ; gsub(/[^a-z0-9]+/, "_", name) ; \
 	     printf "let %s = {crafty_manual|", name ; started = 0 ; blanks = 0 ; next } \
 	   !name { next } \
 	   /^$$/ { if (started) blanks++ ; next } \

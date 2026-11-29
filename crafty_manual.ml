@@ -1,4 +1,4 @@
-(* Generated from docs/crafty.md (md5 24a126e9091099ec5b4590a038aaca67) by the Makefile. Do not edit. *)
+(* Generated from docs/crafty.md (md5 df80b1d2b2a4cca3352665f140f5292a) by the Makefile. Do not edit. *)
 let introduction = {crafty_manual|### A first program
 
     # Three datagrams to a UDP echo server: how many come back?
@@ -168,53 +168,6 @@ is how to fragment by hand, since no fragment has what the checksum covers:
       ../IP!(frag_offset=8)/Raw(d[64:])
       ../IP!(more_frags=true)/Raw(d[:64])
     }
-
-### Running crafty
-
-`crafty [options] file [arg...]` or `crafty [options] -e program [arg...]`,
-where file `-` is stdin.
-
-What follow the file are the program's own arguments (that are returned by
-`arg(n)`. With `-e`, every argument that's not an option is a program's
-argument, and `--` ends the options.
-
-Options:
-
--   `-e PROG`: the program itself, rather than a file.
--   `-i IFACE`: the interface to send from and capture on, rather than the one
-    the kernel routes the program's destinations through (else that of the
-    default route). Crafty needs root, or `setcap cap_net_raw,cap_net_admin=ep`.
--   `--routing kernel|manual`: `kernel` (default) uses kernel routes. `manual`
-    takes gateway from the interface and then does ARP etc.
--   `--tcp LO-HI`, `--udp LO-HI` (repeatable): the fixed ports.
--   `--tcp-ephemeral N|LO-HI`, `--udp-ephemeral N|LO-HI`: how many ephemeral
-    ports to draw, or (repeatable) the ports to pick them from. See also
-    [Budget, ports and permissions](#budget-ports-and-permissions).
--   `--no-fw`: crafty shares the interface's address with the host, whose kernel
-    would answer what crafty receives with TCP resets and ICMP port
-    unreachables, so crafty keeps the kernel off its ports, and refuses those
-    the host listens on. `--no-fw` leaves them to the kernel as well.
--   `--ip ADDR`: an address of crafty's own instead, on the interface's network,
-    for which crafty answers ARP. The kernel is then left alone.
--   `-p [/PATTERN]` (or `--print-packets`): prints the packets à la tcpdump.
--   `--format csv|json`: change the output format to csv or json (json makes -p
-    print all available details of every packet).
--   `--stats`: prints the stats of each stream (see `stats()`) as it ends.
--   `--check`: check the program and quit.
--   `--max-duration` (default: 10m), `--max-packets`, `--max-bytes`,
-    `--max-packets-per-secs`, `--max-bytes-per-secs`, `--max-syns`,
-    `--max-syns-per-secs`, `--max-ram`: the budget.
--   `--local-ip accept|deny:CIDR`, `--remote-ip accept|deny:CIDR` (repeatable),
-    `--mac-spoofing BOOL`, `--exfiltration BOOL`, `--promiscuous BOOL`,
-    `--public-env NAME` (repeatable): permissions (see [Budget, ports and
-    permissions](#budget-ports-and-permissions)).
--   `--reference`: prints the reference manual.
--   `--examples`: prints many examples of use.
--   `--cliref`: exhaustive list of options including seldom used ones.
-
-Exit status: 0 when the program completes, 1 when an error ends it, 2 when it
-does not compile, 3 when a budget stops it, 4 when it sends what its permissions
-deny, 130 when interrupted.
 
 ### Tips
 
@@ -1163,4 +1116,70 @@ probes without an answer.
 Hop 2 only answers half of its probes: hop 3 losing none, what is lost is the
 answers, not the traffic. The losses start between hops 3 and 4, and go on to
 the target.
+|crafty_manual}
+
+let cli_reference = {crafty_manual|### Running crafty
+
+`crafty [options] file [arg...]` or `crafty [options] -e program [arg...]`,
+where file `-` is stdin.
+
+What follows the file are the program's own arguments (returned by `arg(n)`).
+With `-e`, every argument that's not an option is a program's argument, and `--`
+ends the options.
+
+Options:
+
+-   `-e PROG`: the program itself, rather than a file.
+-   `-i IFACE`: the interface to send from and capture on, rather than the one
+    the kernel routes the program's destinations through (else that of the
+    default route). Crafty needs root, or `setcap cap_net_raw,cap_net_admin=ep`.
+-   `--routing kernel|manual`: `kernel` (default) uses kernel routes. `manual`
+    takes gateway from the interface and then does ARP etc.
+-   `--tcp LO-HI`, `--udp LO-HI` (repeatable): the fixed ports.
+-   `--tcp-ephemeral N|LO-HI`, `--udp-ephemeral N|LO-HI`: how many ephemeral
+    ports to draw, or (repeatable) the ports to pick them from. See also
+    [Budget, ports and permissions](#budget-ports-and-permissions).
+-   `--no-fw`: crafty shares the interface's address with the host, whose kernel
+    would answer what crafty receives with TCP resets and ICMP port
+    unreachables, so crafty keeps the kernel off its ports, and refuses those
+    the host listens on. `--no-fw` leaves them to the kernel as well.
+-   `--ip ADDR`: an address of crafty's own instead, on the interface's network,
+    for which crafty answers ARP. The kernel is then left alone.
+-   `-p [/PATTERN]` (or `--print-packets`): prints the packets à la tcpdump.
+-   `--format csv|json`: change the output format to csv or json (json makes -p
+    print all available details of every packet).
+-   `--stats`: prints the stats of each stream (see `stats()`) as it ends.
+-   `--check`: check the program and quit.
+-   `--max-duration` (default: 10m), `--max-packets`, `--max-bytes`,
+    `--max-packets-per-secs`, `--max-bytes-per-secs`, `--max-syns`,
+    `--max-syns-per-secs`, `--max-ram`: the budget.
+-   `--local-ip accept|deny:CIDR`, `--remote-ip accept|deny:CIDR` (repeatable),
+    `--mac-spoofing BOOL`, `--exfiltration BOOL`, `--promiscuous BOOL`,
+    `--public-env NAME` (repeatable): permissions (see [Budget, ports and
+    permissions](#budget-ports-and-permissions)).
+-   `--reference`: prints the reference manual.
+-   `--examples`: prints many examples of use.
+-   `--cliref`: prints this CLI reference.
+
+Exit status: 0 when the program completes, 1 when an error ends it, 2 when it
+does not compile, 3 when a budget stops it, 4 when it sends what its permissions
+deny, 130 when interrupted.
+
+### Other options
+
+-   `-`: reads the program from stdin.
+-   `--`: ends the options, even before a program from `-e`.
+-   `--speed 10Mbps|100Mbps|1Gbps|...|100Gbps`, `--duplex full|half`, `--mtu N`:
+    the link's, rather than the interface's (else 1Gbps, full).
+-   `--linger DURATION` (default 2s): once done, stops after that long without
+    traffic.
+-   `--time-wait DURATION` (default 0): picks no source port again until that
+    long after its stream closed.
+-   `--verbose`: prints the interface's settings and the commands configuring
+    it.
+-   `--warn-error`: takes warnings as errors; `--no-warning`: prints none, and
+    takes none as an error.
+-   `--normalize`: prints the program back, normalised and without comments.
+-   `--cleanup`: undoes what a killed crafty left on the host.
+-   `--help`: prints the introduction.
 |crafty_manual}
