@@ -483,8 +483,10 @@ let () =
     (* A first signal stops the program, or its lingering, and a second one
      * crafty: *)
     let control = ref None and signalled = ref false in
-    let on_packet dir t bits =
-        let wanted f = (Option.get !control).Run.matches f bits in
+    let on_packet dir ts bits =
+        let c = Option.get !control in
+        let t = c.Run.instant_of ts in
+        let wanted f = c.matches f bits in
         if Option.map_default wanted true print_only then (
             let packet = Packet.of_frame bits in
             let summary = Packet.Pdu.Printer.oneline packet in

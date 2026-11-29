@@ -137,6 +137,20 @@ type warning =
      * or never seen those injected; at most once a second: *)
     | Not_captured of int
 
+let print_warning oc = function
+    | Program e ->
+        Prs.print_error oc e
+    | Unrouted (ip, why) ->
+        Printf.fprintf oc "No route to %s: %s" (Ip.Addr.to_dotted_string ip) why
+    | Host_refused (proto, port) ->
+        Printf.fprintf oc "The host %s %d"
+            (if proto = Host_config.Tcp then "reset TCP port" else "refused UDP port")
+            port
+    | Not_injected why ->
+        Printf.fprintf oc "Cannot inject: %s" why
+    | Not_captured n ->
+        Printf.fprintf oc "%d more frames went uncaptured" n
+
 (* Of a frame, as seen after the firewall and the policer: *)
 type dir = Out | In
 
@@ -175,6 +189,9 @@ type control =
        * again, stop the run now: *)
       stop : unit -> unit ;
       now : unit -> Clock.Time.t ;
+      (* The instant of the simulation of a date, such as {!run}'s
+       * [on_packet] is given: *)
+      instant_of : Clock.Wall.t -> Clock.Time.t ;
       (* Whether a frame, sent or received, matches a filter; from the
        * callbacks only: *)
       matches : Itp.filter -> Bitstring.bitstring -> bool ;
@@ -429,9 +446,9 @@ let route_ifname (program : Itp.program) =
  * - [args], [resolver], [getenv]: for [arg()], [resolve()] and [hostname()],
  *   and [getenv()].
  *
- * The callbacks are given the instant of the simulation. They run in its
- * thread, under its lock, and must neither take long nor stop it otherwise
- * than through [control.stop]:
+ * The callbacks are given the instant of the simulation ([on_packet] aside).
+ * They run in its thread, under its lock, and must neither take long nor stop
+ * it otherwise than through [control.stop]:
  *
  * - [on_start]: once running and before any frame, with what controls it.
  * - [info]: with {!Host_config.verbose}, the settings of the run; and when a
@@ -440,8 +457,9 @@ let route_ifname (program : Itp.program) =
  *   reports ([on_report] defaults to printing).
  * - [on_warning]: what the program, or the run, warns of.
  * - [on_packet]: each frame on the wire, as libpcap captured it and with the
- *   instant it did: leaving the interface, what the program sent (with the
- *   marks of the frame sent) and what the host sent from its address;
+ *   date it did (by the wall clock, see [control.instant_of]): leaving the
+ *   interface, what the program sent (with the marks of the frame sent) and
+ *   what the host sent from its address;
  *   arriving, what is for the program, before the firewall and the policer.
  * - [on_stream]: each stream as it closes, then those still open at the end. *)
 let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
@@ -603,12 +621,11 @@ let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
     Fun.protect ~finally:(fun () -> Pcap.close_iface pcap) (fun () ->
     let instant () = Simulation.now sim in
     let secs () = Clock.Time.to_secs (instant ()) in
-    (* When libpcap captured [bits], on the timeline of the simulation, which
-     * dispatches a frame captured in its past at once: *)
+    (* When libpcap captured [bits]: *)
     let captured_at bits =
         match Pcap.captured bits with
-        | Some ts -> Simulation.of_wall_clock sim ts
-        | None -> instant () in
+        | Some ts -> ts
+        | None -> Simulation.to_wall_clock sim (instant ()) in
     let warn w = on_warning (instant ()) w in
     let tell_stream what n = on_stream (instant ()) what n in
     let sent = ref 0 and pkts_out = ref 0 and pkts_in = ref 0
@@ -816,6 +833,7 @@ let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
                 Simulation.asap sim.root.power (fun () -> hurry := true ; h.stop ()) ()
             else ignore (Thread.create (Simulation.stop sim) ())) ;
           now = instant ;
+          instant_of = Simulation.of_wall_clock sim ;
           matches = h.matches ;
           counters } in
     on_start control ;
