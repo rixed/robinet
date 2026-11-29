@@ -183,6 +183,33 @@ type outcome =
       duration : Clock.Interval.t ;
       counters : counters }
 
+(** How [o] ended, in a line, and the exit code of crafty for it: 0 when done,
+ * 1 when failed, 3 when stopped, 4 when denied and 130 when interrupted: *)
+let status_of_outcome o =
+    match o.status, o.limit with
+    (* Whether or not the program was over by the time it was denied: *)
+    | _ when o.denied <> None ->
+        let cause, bits = Option.get o.denied in
+        let what, hint =
+            match cause with
+            | Firewall.Inside ip ->
+                let a = Ip.Addr.to_dotted_string ip in
+                "local address "^ a,
+                Printf.sprintf "; add Accept(%s) to PERMISSIONS.local_ips to spoof it" a
+            | Outside ip -> "remote address "^ Ip.Addr.to_dotted_string ip, ""
+            | Mac m -> "source MAC "^ Eth.Addr.to_hexstring m, ""
+            | Tcp_flags f -> "TCP flags "^ Tcp.Pdu.string_of_flags f, ""
+            | Uninspectable -> "uninspectable frame", "" in
+        Printf.sprintf "stopped: %s not permitted, in %s%s" what
+            (Packet.Pdu.Printer.oneline (Packet.of_frame bits)) hint, 4
+    | Itp.Done, _ -> "OK", 0
+    | Failed e, _ -> "failed: "^ IO.to_string Prs.print_error e, 1
+    | Stopped, Some l -> "stopped: "^ Policer.string_of_limit l, 3
+    | Stopped, None when o.stopped -> "interrupted", 130
+    | Stopped, None when o.over_ram -> "stopped: max-ram", 3
+    | Stopped, None -> "stopped", 3
+    | Running, _ -> "interrupted", 130
+
 (** What a caller can do with a run in progress, from any thread: *)
 type control =
     { (* Stop the program, and then once lingering is over the run; called

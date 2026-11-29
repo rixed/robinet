@@ -528,30 +528,7 @@ let () =
     let o = match res with Ok o -> o | Error e -> failed e in
     let c = o.counters in
     let end_ = Clock.Time.of_interval o.duration in
-    let status_str, code =
-        match o.status, o.limit with
-        (* Whether or not the program was over by the time it was denied: *)
-        | _ when o.denied <> None ->
-            let cause, bits = Option.get o.denied in
-            let what, hint =
-                match cause with
-                | Firewall.Inside ip ->
-                    let a = Ip.Addr.to_dotted_string ip in
-                    "local address "^ a,
-                    Printf.sprintf "; add Accept(%s) to PERMISSIONS.local_ips to spoof it" a
-                | Outside ip -> "remote address "^ Ip.Addr.to_dotted_string ip, ""
-                | Mac m -> "source MAC "^ Eth.Addr.to_hexstring m, ""
-                | Tcp_flags f -> "TCP flags "^ Tcp.Pdu.string_of_flags f, ""
-                | Uninspectable -> "uninspectable frame", "" in
-            Printf.sprintf "stopped: %s not permitted, in %s%s" what
-                (Packet.Pdu.Printer.oneline (Packet.of_frame bits)) hint, 4
-        | Itp.Done, _ -> "OK", 0
-        | Failed e, _ -> "failed: "^ IO.to_string Prs.print_error e, 1
-        | Stopped, Some l -> "stopped: "^ Policer.string_of_limit l, 3
-        | Stopped, None when o.stopped -> "interrupted", 130
-        | Stopped, None when o.over_ram -> "stopped: max-ram", 3
-        | Stopped, None -> "stopped", 3
-        | Running, _ -> "interrupted", 130 in
+    let status_str, code = Run.status_of_outcome o in
     (* What was seen, with the counters that are not 0: *)
     let suspicious =
         List.filter_map (fun (what, names) ->
