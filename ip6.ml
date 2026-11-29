@@ -912,6 +912,27 @@ module Pdu = struct
        | Ok q -> q.src = p.src && Payload.length q.payload = 20 \
        | Error _ -> false)
     *)
+
+    (** Unpack the packet an ICMPv6 error quotes, which may be truncated, with
+     * its ports if any. *)
+    let unpack_quoted bits =
+        Result.map (fun t -> t, Result.to_option (get_ports t))
+            (unpack ~truncated:true bits)
+    (*$T unpack_quoted
+      let src = Ip.Addr.of_string "2001:db8::1" and dst = Ip.Addr.of_string "2001:db8::2" in \
+      let l4 = Bitstring.bitstring_of_string "\x00\x2a\x00\x50" in \
+      let quote ?(extensions=[]) proto = \
+        unpack_quoted (takebytes 60 (pack (make ~extensions proto src dst \
+                                                (Bitstring.concat [ l4 ; randbs 100 ])))) in \
+      let frag offset = [ Extension.Fragment { offset ; more = true ; id = 1l } ] in \
+      (match quote Ip.Proto.udp with \
+       | Ok (t, Some (42, 80)) -> t.src = src && t.dst = dst \
+       | _ -> false) && \
+      (match quote ~extensions:(frag 0) Ip.Proto.tcp with Ok (_, Some (42, 80)) -> true | _ -> false) && \
+      (match quote ~extensions:(frag 1) Ip.Proto.tcp with Ok (_, None) -> true | _ -> false) && \
+      (match quote Ip.Proto.icmpv6 with Ok (_, None) -> true | _ -> false) && \
+      Result.is_error (unpack_quoted (Bitstring.bitstring_of_string "\x60\x00"))
+    *)
     (* The checksum is patched for the final destination, and not in
      * fragments: *)
     (*$T pack

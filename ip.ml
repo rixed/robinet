@@ -1378,22 +1378,21 @@ module Pdu = struct
       Result.is_ok  (unpack (bitstring_of_string ("\x45\x00\x00\x1c" ^ String.make 24 '\x00')))
      *)
 
-    (* Returns the source/dest ports from an IP PDU: *)
-    (* The ports of a [proto] header at the start of [payload]: *)
+    (* The ports of a [proto] header at the start of [payload], of which
+     * nothing else is checked: *)
     let ports_of proto (payload : Payload.t) =
-        if proto = Proto.tcp then (
-            Result.bind (Tcp.Pdu.unpack (payload :> bitstring))
-            (fun tcp ->
-                Ok ((tcp.Tcp.Pdu.src_port :> int),
-                    (tcp.Tcp.Pdu.dst_port :> int)))
-        ) else if proto = Proto.udp then (
-            Result.bind (Udp.Pdu.unpack (payload :> bitstring))
-            (fun udp ->
-                Ok ((udp.Udp.Pdu.src_port :> int),
-                    (udp.Udp.Pdu.dst_port :> int)))
-        ) else Error (lazy "Not TCP nor UDP")
+        if proto <> Proto.tcp && proto <> Proto.udp then
+            Error (lazy "Not TCP nor UDP")
+        else match%bitstring (payload :> bitstring) with
+        | {| src_port : 16 ; dst_port : 16 ; _ : -1 : bitstring |} ->
+            Ok (src_port, dst_port)
+        | {| _ |} ->
+            Error (lazy "Too short for ports")
 
-    let get_ports ip = ports_of ip.proto ip.payload
+    (** The TCP or UDP ports, unless the payload is a later fragment: *)
+    let get_ports ip =
+        if ip.frag_offset > 0 then Error (lazy "Not the first fragment")
+        else ports_of ip.proto ip.payload
 
     (** Unpack an ip packets and return the ip PDU, source port and dest port. *)
     let unpack_with_ports bits =
@@ -1411,6 +1410,25 @@ module Pdu = struct
             flip Result.bind \
                 (fun (_, src, dst) -> Ok (src, dst)) \
         )
+     *)
+
+    (** Unpack the packet an ICMP error quotes, of which only the IP header
+     * and the next 8 bytes are sure to be there, with its ports if any. *)
+    let unpack_quoted bits =
+        Result.map (fun ip -> ip, Result.to_option (get_ports ip)) (unpack bits)
+    (*$T unpack_quoted
+      let src = Addr.of_string "192.0.2.1" and dst = Addr.of_string "192.0.2.2" in \
+      let l4 = bitstring_of_string "\x00\x2a\x00\x50\x00\x00\x00\x01" in \
+      let quote ?frag_offset proto = \
+        unpack_quoted (pack (make ?frag_offset proto src dst (concat [ l4 ; randbs 20 ]))) in \
+      (match quote Proto.tcp with \
+       | Ok (ip, Some (42, 80)) -> ip.src = src && ip.dst = dst \
+       | _ -> false) && \
+      (match unpack_quoted (takebytes 28 (pack (make Proto.udp src dst (concat [ l4 ; randbs 20 ])))) with \
+       | Ok (_, Some (42, 80)) -> true | _ -> false) && \
+      (match quote ~frag_offset:1 Proto.tcp with Ok (_, None) -> true | _ -> false) && \
+      (match quote Proto.icmp with Ok (_, None) -> true | _ -> false) && \
+      Result.is_error (unpack_quoted (bitstring_of_string "\x45\x00"))
      *)
 
     (** What a datagram's header says.
