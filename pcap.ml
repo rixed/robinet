@@ -1334,9 +1334,7 @@ let captures_lock = Mutex.create ()
 
 let with_captures f =
     Mutex.lock captures_lock ;
-    match f captures with
-    | x -> Mutex.unlock captures_lock ; x
-    | exception e -> Mutex.unlock captures_lock ; raise e
+    finally (fun () -> Mutex.unlock captures_lock) f captures
 
 (** When [bits] was captured by a {!sniffer}, if it is (part of) a frame one
  * captured. *)
