@@ -503,6 +503,9 @@ let () =
     let res =
         Fun.protect ~finally:(fun () -> Run.Iface.release iface) (fun () ->
             let r = match Run.reserve iface ?own_ip:!own_ip limits with Ok r -> r | Error e -> failed e in
+            (match Run.check r ~fw ~kernel_routing program.body with
+            | Ok () -> ()
+            | Error e -> Run.cancel r ; failed e) ;
             Simulation.with_trapped [ Sys.sigint ; Sys.sigterm ]
                 ~on_signal:(fun () ->
                     signalled := true ;

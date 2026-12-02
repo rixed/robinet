@@ -443,63 +443,16 @@ let route_ifname (program : Itp.program) =
             (String.concat ", " (List.map (fun (i, d) ->
                 Ip.Addr.to_dotted_string d ^" through "^ i) routes)))
 
-(** Run [body], as {!Crafty_interp.Partial.block} may have made it, with
- * reservation [r], and return how it went, once it is over, what it changed
- * on the host undone and [r] given up; or why it did not run. A reservation
- * runs once.
- *
- * Runs on the same interface at once must not capture each other's frames:
- * with addresses of their own, or else ports of their own, which
- * {!reserve} keeps apart.
- *
- * - [fw]: keep the kernel off the program's ports, if any (not with
- *   [own_ip]).
- * - [kernel_routing]: ask the kernel for each packet's route (default, on
- *   Linux), rather than use the interface's subnets and gateways. With
- *   [any_iface], the kernel may tell of another interface (refused), as when
- *   the interface was not chosen but is that of the default route.
- * - [speed], [full_duplex], [mtu]: of the link, rather than the interface's
- *   (or else 1Gbps, full duplex).
- * - [linger]: once the program is over, stop after that long without
- *   traffic.
- * - [time_wait]: how long a local port is not picked again once its stream
- *   went away (default: 0).
- * - [strict_ports]: fail on a source port given out of the program's ports,
- *   rather than warn of it; which runs that share an address need, lest one
- *   takes the port of another.
- * - [format]: what [format()] writes.
- * - [while_]: polled about twice a second from another thread; once false,
- *   the run is stopped as with [control.stop].
- * - [args], [resolver], [getenv]: for [arg()], [resolve()] and [hostname()],
- *   and [getenv()].
- *
- * The callbacks are given the instant of the simulation ([on_packet] aside).
- * They run in its thread, under its lock, and must neither take long nor stop
- * it otherwise than through [control.stop]:
- *
- * - [on_start]: once running and before any frame, with what controls it.
- * - [info]: with {!Host_config.verbose}, the settings of the run; and when a
- *   limit of the budget is reached.
- * - [on_print], [on_print_err], [on_report]: what the program prints and
- *   reports ([on_report] defaults to printing).
- * - [on_warning]: what the program, or the run, warns of.
- * - [on_packet]: each frame on the wire, as libpcap captured it and with the
- *   date it did (by the wall clock, see [control.instant_of]): leaving the
- *   interface, what the program sent (with the marks of the frame sent) and
- *   what the host sent from its address;
- *   arriving, what is for the program, before the firewall and the policer.
- * - [on_stream]: each stream as it closes, then those still open at the end. *)
-let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
-        ?speed ?full_duplex ?mtu ?(linger=Clock.Interval.sec 2.) ?(time_wait=Clock.Interval.zero) ?strict_ports ?format ?args
-        ?(while_=fun () -> true) ~resolver ~getenv
-        ?(on_start=ignore) ?(info=ignore)
-        ?(on_print=fun _ _ -> ()) ?(on_print_err=fun _ _ -> ()) ?on_report
-        ?(on_warning=fun _ _ -> ()) ?(on_packet=fun _ _ _ -> ())
-        ?(on_stream=fun _ _ _ -> ())
-        (body : Typ.block) =
-    if Atomic.exchange r.ran true || Atomic.get r.left then
-        Error (Setup "This reservation was run or cancelled already.") else
-    Fun.protect ~finally:(fun () -> cancel r) @@ fun () ->
+(* What {!check} finds out, for {!run}: *)
+type checked =
+    { fw : bool ;
+      kernel_routing : bool ;
+      (* The program's own: *)
+      addresses : Ip.Cidr.t list ;
+      (* Whether to keep the kernel from forwarding what is for [own_ip]: *)
+      forward_drop : bool }
+
+let checked (r : reservation) ~fw ?kernel_routing (body : Typ.block) =
     let ( let* ) = Stdlib.Result.bind in
     let refuse cond e = if cond then Error (Setup e) else Ok () in
     let iface = r.iface and own_ip = r.own_ip and limits = r.limits
@@ -509,7 +462,6 @@ let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
     let fw = fw && ports <> [] in
     let permissions = limits.permissions in
     let flag = Option.default false in
-    let promisc = flag permissions.promiscuous in
     (* Unless allowed, nothing received is sent: *)
     let* () =
         if flag permissions.exfiltration then Ok () else
@@ -573,6 +525,97 @@ let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
                   body with
         | [] -> Ok ()
         | es -> Error (Denied es) in
+    let forward_drop =
+        Option.map_default (fun ip -> Host_config.ip_forward ~v6:(Ip.Addr.is_v6 ip) ())
+                           false own_ip in
+    let* () =
+        refuse ((fw || own_ip <> None) && not iface.rx_offloads_off)
+            (Printf.sprintf "Interface %s was set up with its RX offloads on, \
+                             which a run that changes the host needs off." ifname) in
+    let changes_host = fw || forward_drop in
+    let* () = refuse (changes_host && not (Privileges.has_net_admin ())) (needs_net_admin ifname) in
+    let* () =
+        if not changes_host then Ok () else
+        try Ok (Host_config.require ("nft" :: (if fw then [ "sysctl" ] else [])))
+        with e -> Error (Setup (Printexc.to_string e)) in
+    Ok { fw ; kernel_routing ; addresses ; forward_drop }
+
+(** Whether [body] can run with reservation [r], with [fw] and
+ * [kernel_routing] as for {!run}, or why not; without changing anything.
+ * {!run} checks again, as what the host listens on may have changed. *)
+let check r ?(fw=false) ?kernel_routing body =
+    checked r ~fw ?kernel_routing body |> Result.map ignore
+
+(** Run [body], as {!Crafty_interp.Partial.block} may have made it, with
+ * reservation [r], and return how it went, once it is over, what it changed
+ * on the host undone and [r] given up; or why it did not run. A reservation
+ * runs once.
+ *
+ * Runs on the same interface at once must not capture each other's frames:
+ * with addresses of their own, or else ports of their own, which
+ * {!reserve} keeps apart.
+ *
+ * - [fw]: keep the kernel off the program's ports, if any (not with
+ *   [own_ip]).
+ * - [kernel_routing]: ask the kernel for each packet's route (default, on
+ *   Linux), rather than use the interface's subnets and gateways. With
+ *   [any_iface], the kernel may tell of another interface (refused), as when
+ *   the interface was not chosen but is that of the default route.
+ * - [speed], [full_duplex], [mtu]: of the link, rather than the interface's
+ *   (or else 1Gbps, full duplex).
+ * - [linger]: once the program is over, stop after that long without
+ *   traffic.
+ * - [time_wait]: how long a local port is not picked again once its stream
+ *   went away (default: 0).
+ * - [strict_ports]: fail on a source port given out of the program's ports,
+ *   rather than warn of it; which runs that share an address need, lest one
+ *   takes the port of another.
+ * - [format]: what [format()] writes.
+ * - [while_]: polled about twice a second from another thread; once false,
+ *   the run is stopped as with [control.stop].
+ * - [args], [resolver], [getenv]: for [arg()], [resolve()] and [hostname()],
+ *   and [getenv()].
+ *
+ * The callbacks are given the instant of the simulation ([on_packet] aside).
+ * They run in its thread, under its lock, and must neither take long nor stop
+ * it otherwise than through [control.stop]:
+ *
+ * - [on_start]: once running and before any frame, with what controls it.
+ * - [info]: with {!Host_config.verbose}, the settings of the run; and when a
+ *   limit of the budget is reached.
+ * - [on_print], [on_print_err], [on_report]: what the program prints and
+ *   reports ([on_report] defaults to printing).
+ * - [on_warning]: what the program, or the run, warns of.
+ * - [on_packet]: each frame on the wire, as libpcap captured it and with the
+ *   date it did (by the wall clock, see [control.instant_of]): leaving the
+ *   interface, what the program sent (with the marks of the frame sent) and
+ *   what the host sent from its address;
+ *   arriving, what is for the program, before the firewall and the policer.
+ * - [on_stream]: each stream as it closes, then those still open at the end. *)
+let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
+        ?speed ?full_duplex ?mtu ?(linger=Clock.Interval.sec 2.) ?(time_wait=Clock.Interval.zero) ?strict_ports ?format ?args
+        ?(while_=fun () -> true) ~resolver ~getenv
+        ?(on_start=ignore) ?(info=ignore)
+        ?(on_print=fun _ _ -> ()) ?(on_print_err=fun _ _ -> ()) ?on_report
+        ?(on_warning=fun _ _ -> ()) ?(on_packet=fun _ _ _ -> ())
+        ?(on_stream=fun _ _ _ -> ())
+        (body : Typ.block) =
+    if Atomic.exchange r.ran true || Atomic.get r.left then
+        Error (Setup "This reservation was run or cancelled already.") else
+    Fun.protect ~finally:(fun () -> cancel r) @@ fun () ->
+    let ( let* ) = Stdlib.Result.bind in
+    let* { fw ; kernel_routing ; addresses ; forward_drop } =
+        checked r ~fw ?kernel_routing body in
+    let iface = r.iface and own_ip = r.own_ip and limits = r.limits
+    and ports = r.ports in
+    let ifname = iface.ifname and host = iface.host in
+    let permissions = limits.permissions in
+    let flag = Option.default false in
+    let promisc = flag permissions.promiscuous in
+    let rules =
+        let own = List.map (fun c -> fst (c : Ip.Cidr.t :> Ip.Addr.t * int)) addresses in
+        Typ.address_rules ~own % Option.default [] in
+    let changes_host = fw || forward_drop in
     let speed = speed |? (iface.speed |? EthSpeed.Eth1Gbps)
     and full_duplex = full_duplex |? (iface.full_duplex |? true)
     and mtu = mtu |? host.mtu in
@@ -597,19 +640,6 @@ let run (r : reservation) ?(fw=false) ?kernel_routing ?(any_iface=false)
                               exfiltration %b; promiscuous %b."
             (rules permissions.local_ips) (rules permissions.remote_ips)
             (flag permissions.mac_spoofing) (flag permissions.exfiltration) promisc)) ;
-    let forward_drop =
-        Option.map_default (fun ip -> Host_config.ip_forward ~v6:(Ip.Addr.is_v6 ip) ())
-                           false own_ip in
-    let* () =
-        refuse ((fw || own_ip <> None) && not iface.rx_offloads_off)
-            (Printf.sprintf "Interface %s was set up with its RX offloads on, \
-                             which a run that changes the host needs off." ifname) in
-    let changes_host = fw || forward_drop in
-    let* () = refuse (changes_host && not (Privileges.has_net_admin ())) (needs_net_admin ifname) in
-    let* () =
-        if not changes_host then Ok () else
-        try Ok (Host_config.require ("nft" :: (if fw then [ "sysctl" ] else [])))
-        with e -> Error (Setup (Printexc.to_string e)) in
     let* changes =
         if not changes_host then Ok None else (
             if !Host_config.verbose then
