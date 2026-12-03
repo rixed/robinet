@@ -235,6 +235,7 @@ end
 
 module TRX =
 struct
+    (*$< TRX *)
     (**
     Behavior on incoming packets:
 {v
@@ -277,27 +278,46 @@ v}
         Hashtbl.replace in_h in_k last_idx ;
         last_idx
 
-    let patch_src_port proto bits port =
-        if proto = Ip.Proto.tcp then (
-            Tcp.Pdu.unpack bits |>
-            Result.map (fun pdu ->
-                Tcp.Pdu.pack { pdu with Tcp.Pdu.src_port = Tcp.Port.o port })
-        ) else if proto = Ip.Proto.udp then (
-            Udp.Pdu.unpack bits |>
-            Result.map (fun pdu ->
-                Udp.Pdu.pack { pdu with Udp.Pdu.src_port = Udp.Port.o port })
-        ) else Error (lazy "Neither UDP nor TCP")
+    (* [bits], a TCP or UDP segment or the first fragment of one, with the port
+     * [port_at] bytes in set to [port], on behalf of an address changed from
+     * [old_addr] to [new_addr]. The checksum is adjusted (RFC 1624), as it may
+     * cover fragments not at hand and a wrong one is to stay wrong. A UDP
+     * datagram with no checksum keeps none. *)
+    let patch_port proto port_at ~old_addr ~new_addr bits port =
+        let b = Bytes.of_string (string_of_bitstring bits) in
+        let old_port = Bytes.get_uint16_be b port_at in
+        Bytes.set_uint16_be b port_at port ;
+        let at = if proto = Ip.Proto.tcp then 16 else 6 in
+        if Bytes.length b >= at + 2 then (
+            let chk = Bytes.get_uint16_be b at in
+            if proto = Ip.Proto.tcp || chk <> 0 then (
+                let words a =
+                    let i = Int32.to_int (Ip.Addr.to_int32 a) land 0xffffffff in
+                    [ i lsr 16 ; i land 0xffff ] in
+                let sum =
+                    List.fold_left2 (fun sum old_w new_w ->
+                        sum + (lnot old_w land 0xffff) + new_w
+                    ) (lnot chk land 0xffff)
+                    (old_port :: words old_addr) (port :: words new_addr) in
+                let rec wrap s =
+                    if s < 0x10000 then s
+                    else wrap ((s land 0xffff) + (s lsr 16)) in
+                let chk = lnot (wrap sum) land 0xffff in
+                (* 0 means no checksum in UDP (RFC 768): *)
+                let chk =
+                    if chk = 0 && proto = Ip.Proto.udp then 0xffff else chk in
+                Bytes.set_uint16_be b at chk
+            )
+        ) ;
+        bitstring_of_string (Bytes.unsafe_to_string b)
 
-    let patch_dst_port proto bits port =
-        if proto = Ip.Proto.tcp then (
-            Tcp.Pdu.unpack bits |>
-            Result.map (fun pdu ->
-                Tcp.Pdu.pack { pdu with Tcp.Pdu.dst_port = Tcp.Port.o port })
-        ) else if proto = Ip.Proto.udp then (
-            Udp.Pdu.unpack bits |>
-            Result.map (fun pdu ->
-                Udp.Pdu.pack { pdu with Udp.Pdu.dst_port = Udp.Port.o port })
-        ) else Error (lazy "Neither UDP nor TCP")
+    let patch_src_port proto = patch_port proto 0
+    let patch_dst_port proto = patch_port proto 2
+
+    (* [ip] with that payload, left as it is: [Ip.Pdu.pack] would give a
+     * checksum to a UDP datagram that has none. *)
+    let pack_translated ip l4 =
+        concat [ Ip.Pdu.pack_header ip ; l4 ]
 
     let patch_icmp_id (icmp : Icmp.Pdu.t) new_id =
         let payload =
@@ -335,11 +355,10 @@ v}
         let cnx = OrdArray.get st.cnxs n in
         cnx.last_used <- Simulation.now (Simulation.of_widget st.widget) ;
         let new_src_port = cnx.nat_num in
-        patch_src_port ip.proto (ip.payload :> bitstring) new_src_port |>
-        Result.iter (fun pld ->
-            let payload = Payload.o pld in
-            let ip = { ip with src = st.addr ; payload } in
-            st.emit (Ip.Pdu.pack ip))
+        let l4 =
+            patch_src_port ip.proto ~old_addr:ip.src ~new_addr:st.addr
+                           (ip.payload :> bitstring) new_src_port in
+        st.emit (pack_translated { ip with src = st.addr } l4)
 
     let do_icmp_request_nat (st : State.t) (ip : Ip.Pdu.t) (icmp : Icmp.Pdu.t) msg_type id =
         (* If we track this ping already, reuse the former outside id: *)
@@ -470,11 +489,10 @@ v}
             let cnx = OrdArray.get st.cnxs n in
             cnx.last_used <- Simulation.now (Simulation.of_widget st.widget) ;
             Log.(log st.widget.logger Debug (lazy (Printf.sprintf "Translating back from NATed port %d to original port %d" cnx.nat_num cnx.orig_num))) ;
-            patch_dst_port ip.proto (ip.payload :> bitstring) cnx.orig_num |>
-            Result.iter (fun pld ->
-                let payload = Payload.o pld in
-                let ip = { ip with dst = cnx.orig_addr ; payload } in
-                st.recv (Ip.Pdu.pack ip)) in
+            let l4 =
+                patch_dst_port ip.proto ~old_addr:ip.dst ~new_addr:cnx.orig_addr
+                               (ip.payload :> bitstring) cnx.orig_num in
+            st.recv (pack_translated { ip with dst = cnx.orig_addr } l4) in
         let inc_sock = State.{ proto = ip.proto ;
                             src_addr = ip.src ; src_port ;
                             dst_addr = ip.dst ; dst_port } in
@@ -713,4 +731,95 @@ v}
                   busy_for = (fun () -> st.recv_busy_for ()) ;
                   set_read = fun f busy_for ->
                       st.emit <- f ; st.emit_busy_for <- busy_for } }
+
+    (* Translation both ways keeps a right checksum right, a wrong one wrong
+     * and a missing one missing, first fragments included: *)
+    (*$R make
+        let sim = Simulation.make ~realtime:false "nat-checksum" in
+        let a = Ip.Addr.of_string in
+        let inside = a "192.168.0.2" and public = a "80.82.17.127"
+        and far = a "80.82.17.1" in
+        let nat = make (State.make ~parent:sim.root public) in
+        let out = ref None and into = ref None in
+        nat.out.set_read (fun bits -> out := Some bits) never_busy ;
+        nat.ins.set_read (fun bits -> into := Some bits) never_busy ;
+        let take what (r : bitstring option ref) src dst =
+            assert_bool (what ^": nothing came out") (!r <> None) ;
+            let ip = Result.get_ok (Ip.Pdu.unpack (Option.get !r)) in
+            r := None ;
+            assert_equal ~msg:(what ^": source") src ip.Ip.Pdu.src ;
+            assert_equal ~msg:(what ^": destination") dst ip.Ip.Pdu.dst ;
+            ip in
+        let l4_of (ip : Ip.Pdu.t) = (ip.payload :> bitstring) in
+        (* The sum over the pseudo header and a whole segment, which is zero
+         * when its checksum is right: *)
+        let residue (ip : Ip.Pdu.t) l4 =
+            let%bitstring pseudo = {|
+                Ip.Addr.to_int32 ip.src : 32 ; Ip.Addr.to_int32 ip.dst : 32 ;
+                0 : 8 ; (ip.proto :> int) : 8 ; bytelength l4 : 16 |} in
+            sum (concat [ pseudo ; l4 ]) in
+        let port_of ip = Result.get_ok (Ip.Pdu.get_ports ip) in
+        let data = bitstring_of_string (String.init 100 Char.chr) in
+        let udp src dst =
+            Udp.Pdu.(make ~src_port:(Udp.Port.o src) ~dst_port:(Udp.Port.o dst)
+                          data |> pack)
+        and tcp src dst =
+            Tcp.Pdu.(make ~src_port:(Tcp.Port.o src) ~dst_port:(Tcp.Port.o dst)
+                          data |> pack) in
+        let packet src dst proto l4 =
+            Ip.Pdu.(make proto src dst l4 |> pack) in
+        (* Send what [forge] makes of a packet each way and hand over to
+         * [check] what was sent and what came out of the NAT: *)
+        let round_trip name proto segment forge check =
+            let sent = forge (packet inside far proto (segment 1234 80)) in
+            nat.ins.write sent ;
+            let ip = take (name ^" out") out public far in
+            check (name ^" out") sent ip ;
+            let nat_port = fst (port_of ip) in
+            let sent = forge (packet far public proto (segment 80 nat_port)) in
+            nat.out.write sent ;
+            let ip = take (name ^" back") into far inside in
+            check (name ^" back") sent ip ;
+            assert_equal ~msg:(name ^": port") 1234 (snd (port_of ip)) in
+        (* Overwrite byte [at] of the L4 payload: *)
+        let poke at v bits =
+            let b = Bytes.of_string (string_of_bitstring bits) in
+            Bytes.set_uint8 b (20 + at) v ;
+            bitstring_of_string (Bytes.to_string b) in
+        let assert_int msg = assert_equal ~msg ~printer:string_of_int in
+        [ "UDP", Ip.Proto.udp, udp ; "TCP", Ip.Proto.tcp, tcp ] |>
+        List.iter (fun (name, proto, segment) ->
+            round_trip name proto segment identity (fun what _ ip ->
+                assert_int (what ^": checksum") 0 (residue ip (l4_of ip))) ;
+            (* A corrupted payload is off by as much as it was: *)
+            let residue_of_bits bits =
+                let ip = Result.get_ok (Ip.Pdu.unpack bits) in
+                residue ip (l4_of ip) in
+            round_trip (name ^" corrupted") proto segment (poke 60 0xff)
+                (fun what sent ip ->
+                    assert_bool (what ^": not broken")
+                        (residue_of_bits sent <> 0) ;
+                    assert_int (what ^": checksum")
+                        (residue_of_bits sent) (residue ip (l4_of ip))) ;
+            (* The first fragment, completed with the others, which hold nothing
+             * but data: *)
+            let fragments bits =
+                Ip.Pdu.fragment 60 (Result.get_ok (Ip.Pdu.unpack bits)) in
+            let others =
+                List.tl (fragments (packet inside far proto (segment 1 2))) |>
+                List.map (fun bits ->
+                    l4_of (Result.get_ok (Ip.Pdu.unpack bits))) in
+            round_trip (name ^" fragmented") proto segment
+                (fun bits -> List.hd (fragments bits))
+                (fun what _ ip ->
+                    assert_int (what ^": checksum")
+                        0 (residue ip (concat (l4_of ip :: others))))) ;
+        round_trip "UDP without checksum" Ip.Proto.udp udp
+            (fun bits -> poke 7 0 (poke 6 0 bits))
+            (fun what _ ip ->
+                match Udp.Pdu.unpack (l4_of ip) with
+                | Ok udp -> assert_int (what ^": checksum") 0 udp.checksum
+                | Error e -> assert_failure (Lazy.force e))
+     *)
+    (*$>*)
 end
