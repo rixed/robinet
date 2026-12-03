@@ -16,6 +16,7 @@ gmon.out
 *.byte
 *.opt
 *.top
+tmp/
 tags
 _build
 docs/*.html
