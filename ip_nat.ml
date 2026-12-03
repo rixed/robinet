@@ -230,6 +230,21 @@ struct
         | IcmpKeys { inc_sock ; out_sock } ->
             Hashtbl.remove t.inc_icmp_h inc_sock ;
             Hashtbl.remove t.out_icmp_h out_sock
+
+    (* Where in [cnxs] to track a connection with those keys: in place of the
+     * one that has any of them already, so that a key leads to a single
+     * connection, or else of the least recently used. *)
+    let slot_for (t : t) keys =
+        let find inc_h inc_sock out_h out_sock =
+            try Hashtbl.find inc_h inc_sock with Not_found ->
+            try Hashtbl.find out_h out_sock with Not_found ->
+            OrdArray.last t.cnxs in
+        match keys with
+        | None -> OrdArray.last t.cnxs
+        | SocketKeys { inc_sock ; out_sock } ->
+            find t.inc_cnxs_h inc_sock t.out_cnxs_h out_sock
+        | IcmpKeys { inc_sock ; out_sock } ->
+            find t.inc_icmp_h inc_sock t.out_icmp_h out_sock
     (*$>*)
 end
 
@@ -258,25 +273,37 @@ v}
 v}
     Lookup (inside_addr, inside_port, outside_port, proto) in out_cnxs_h.
     If the cnx is found then replace the inside_addr:inside_port by nat_addr:cnx.nat_num.
-    If nothing is found, create the cnx as:
+    If nothing is found, create the cnx, with a random port that is not in use
+    with that destination, as:
     {[ { nat_num=random_port; orig_addr=inside_addr; orig_num=inside_port } ]}
     and insert it with the above key in out_cnxs_h.
     Also, insert this cnx in inc_cnxs_h with key (outside_addr, outside_port, random_port, proto).
 
     *)
 
+    (* A random port or ICMP id, from [min] to 65535, for which [key_of] is not
+     * in [h] unless they all are. *)
+    let pick_num h min key_of =
+        let range = 65536 - min in
+        let start = Random.int range in
+        let rec loop i =
+            let num = min + (start + i) mod range in
+            if i < range && Hashtbl.mem h (key_of num) then loop (i + 1)
+            else num in
+        loop 0
+
     let start_tracking (st : State.t) orig_addr orig_num nat_num in_h in_k keys =
-        let last_idx = OrdArray.last st.cnxs in
-        let prev = OrdArray.get st.cnxs last_idx in
+        let idx = State.slot_for st keys in
+        let prev = OrdArray.get st.cnxs idx in
         let now_ = Simulation.now (Simulation.of_widget st.widget) in
         if prev.keys <> State.None then
             Log.(log st.widget.logger Debug (lazy (Printf.sprintf "Recycling an old connection last used %s ago" Clock.(Interval.to_string Time.(diff now_ prev.last_used))))) ;
-        State.unkey_cnx st (OrdArray.get st.cnxs last_idx).keys ;
-        OrdArray.set st.cnxs last_idx
+        State.unkey_cnx st prev.keys ;
+        OrdArray.set st.cnxs idx
             { orig_addr ; orig_num ; nat_num ; keys ; last_used = now_ } ;
         (* replace also entry in one of the incoming hashes: *)
-        Hashtbl.replace in_h in_k last_idx ;
-        last_idx
+        Hashtbl.replace in_h in_k idx ;
+        idx
 
     (* [bits], a TCP or UDP segment or the first fragment of one, with the port
      * [port_at] bytes in set to [port], on behalf of an address changed from
@@ -334,24 +361,18 @@ v}
                             dst_addr = ip.dst ;
                             dst_port = dst_port } in
         let n = hash_find_or_insert st.out_cnxs_h out_sock (fun () ->
-            (* FIXME: to avoid reusing a port that's already in use with
-             * the same dest, use a long sequence of "random" generator
-             * for that port number range *)
-            let random_port = st.min_port + Random.int (65536 - st.min_port) in
-            let inc_sock = State.{ proto = ip.proto ;
-                                src_addr = ip.dst ;
-                                src_port = dst_port ;
-                                dst_addr = st.addr ;
-                                dst_port = random_port } in
-            start_tracking st ip.src src_port random_port st.inc_cnxs_h inc_sock
+            let inc_sock_of port =
+                State.{ proto = ip.proto ;
+                     src_addr = ip.dst ;
+                     src_port = dst_port ;
+                     dst_addr = st.addr ;
+                     dst_port = port } in
+            let nat_port = pick_num st.inc_cnxs_h st.min_port inc_sock_of in
+            let inc_sock = inc_sock_of nat_port in
+            start_tracking st ip.src src_port nat_port st.inc_cnxs_h inc_sock
                 State.(SocketKeys { inc_sock ; out_sock })) in
         OrdArray.promote st.cnxs n ;
         (* perform source NAT *)
-        (* FIXME: also check that (OrdArray.get st.cnxs n).orig_num correspond to
-         * src_port and orig_addr to ip.src, otherwise it means we are reusing
-         * an outdated hash entry!
-         * Do this each time we read from OrdArray. *)
-        (* FIXME: Also, clean the hash when that happen. Store the hash key in cnx? *)
         let cnx = OrdArray.get st.cnxs n in
         cnx.last_used <- Simulation.now (Simulation.of_widget st.widget) ;
         let new_src_port = cnx.nat_num in
@@ -366,13 +387,14 @@ v}
                                dst_addr = ip.dst ;
                                msg_type ; id } in
         let n = hash_find_or_insert st.out_icmp_h out_sock (fun () ->
-            (* FIXME: same as above *)
-            let random_id = randi 8 in
-            let inc_sock = State.{ src_addr = ip.dst ;
-                                   dst_addr = st.addr ;
-                                   msg_type = Icmp.MsgType.reply_of msg_type ;
-                                   id = random_id } in
-            start_tracking st ip.src id random_id st.inc_icmp_h inc_sock
+            let inc_sock_of id =
+                State.{ src_addr = ip.dst ;
+                        dst_addr = st.addr ;
+                        msg_type = Icmp.MsgType.reply_of msg_type ;
+                        id } in
+            let nat_id = pick_num st.inc_icmp_h 0 inc_sock_of in
+            let inc_sock = inc_sock_of nat_id in
+            start_tracking st ip.src id nat_id st.inc_icmp_h inc_sock
                 State.(IcmpKeys { inc_sock ; out_sock })) in
         OrdArray.promote st.cnxs n ;
         (* Actually substitute the id: *)
@@ -820,6 +842,78 @@ v}
                 match Udp.Pdu.unpack (l4_of ip) with
                 | Ok udp -> assert_int (what ^": checksum") 0 udp.checksum
                 | Error e -> assert_failure (Lazy.force e))
+     *)
+
+    (* Connections to the same destination have distinct ports, as long as there
+     * are enough of them, and pings have distinct ids: *)
+    (*$R make
+        let sim = Simulation.make ~realtime:false "nat-collisions" in
+        let a = Ip.Addr.of_string in
+        let public = a "80.82.17.127"
+        and far = a "80.82.17.1" and far2 = a "80.82.17.2" in
+        let host i = a (Printf.sprintf "192.168.0.%d" i) in
+        let make_nat () =
+            (* Only three ports: *)
+            let st = State.make ~min_port:65533 ~parent:sim.root public in
+            let nat = make st in
+            let out = ref None and into = ref None in
+            nat.out.set_read (fun bits -> out := Some bits) never_busy ;
+            nat.ins.set_read (fun bits -> into := Some bits) never_busy ;
+            (* What comes out, if anything, of writing [bits] there: *)
+            let via (dev : dev) r bits =
+                r := None ;
+                dev.write bits ;
+                Option.map (fun b -> Result.get_ok (Ip.Pdu.unpack b)) !r in
+            st, via nat.ins out, via nat.out into in
+        let udp src src_port dst dst_port =
+            Udp.Pdu.(make ~src_port:(Udp.Port.o src_port)
+                          ~dst_port:(Udp.Port.o dst_port)
+                          empty_bitstring |> pack) |>
+            Ip.Pdu.make Ip.Proto.udp src dst |> Ip.Pdu.pack in
+        let assert_int msg = assert_equal ~msg ~printer:string_of_int in
+        let num_distinct l = List.length (List.sort_unique Int.compare l) in
+        let _, send, reply = make_nat () in
+        let connect i dst =
+            let ip = Option.get (send (udp (host i) 1234 dst 80)) in
+            i, dst, fst (Result.get_ok (Ip.Pdu.get_ports ip)) in
+        let port_of (_, _, port) = port in
+        (* Whether the reply reaches the host that connected: *)
+        let is_tracked (i, dst, port) =
+            match reply (udp dst 80 public port) with
+            | None -> false
+            | Some ip -> ip.Ip.Pdu.dst = host i in
+        let cnxs = List.init 3 (fun i -> connect (i + 1) far) in
+        assert_int "distinct ports" 3 (num_distinct (List.map port_of cnxs)) ;
+        assert_bool "all tracked" (List.for_all is_tracked cnxs) ;
+        let other = connect 4 far2 in
+        assert_bool "another destination is tracked" (is_tracked other) ;
+        assert_bool "and takes no port" (List.for_all is_tracked cnxs) ;
+        let extra = connect 5 far in
+        assert_bool "one too many is tracked" (is_tracked extra) ;
+        assert_int "in place of a single one"
+            2 (List.length (List.filter is_tracked cnxs)) ;
+        assert_bool "to the same destination" (is_tracked other) ;
+        let _, send, _ = make_nat () in
+        let ping i =
+            let ip =
+                Icmp.Pdu.(make_echo_request i 1 |> pack) |>
+                Ip.Pdu.make Ip.Proto.icmp (host 1) far |> Ip.Pdu.pack |>
+                send |> Option.get in
+            match Icmp.Pdu.unpack (ip.Ip.Pdu.payload :> bitstring) with
+            | Ok Icmp.Pdu.{ payload = Ids (id, _, _) ; _ } -> id
+            | _ -> assert_failure "not a ping" in
+        assert_int "distinct ids" 200 (num_distinct (List.init 200 ping)) ;
+        (* Two external ports leading to the same internal one, from the same
+         * remote port: the last one only is tracked. *)
+        let st, _, reply = make_nat () in
+        st.port_forwards <-
+            List.map (State.port_forward ~proto:Ip.Proto.udp ~internal_port:80
+                                         (host 1)) [ 8080 ; 8081 ] ;
+        List.iter (fun port ->
+            assert_bool "forwarded" (reply (udp far 1234 public port) <> None) ;
+            assert_int "incoming keys" 1 (Hashtbl.length st.inc_cnxs_h) ;
+            assert_int "outgoing keys" 1 (Hashtbl.length st.out_cnxs_h)
+        ) [ 8080 ; 8081 ; 8080 ]
      *)
     (*$>*)
 end
