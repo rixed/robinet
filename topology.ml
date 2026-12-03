@@ -1082,20 +1082,24 @@ let new_simulation ?topology ?(paused=false) ?(start=true) name =
                                (says b "gw/router/#0/eth" "MAC")
  *)
 
-(* A router's limit on ICMP errors is saved and loaded: *)
+(* A router's limit on ICMP errors is saved and loaded, and so is that of the
+ * router within a gateway: *)
 (*$R to_simulation
-    let a = Simulation.make ~realtime:false "errors-a" in
-    ignore (Device.make_from_params "router" ~parent:a.root "r" []) ;
-    let r = Option.get (Widget.find_within a.root "r") in
-    let set name v =
-        let p = List.find (fun (p : Widget.property) -> p.name = name)
-                          r.properties in
-        Option.get p.setter v in
-    set "errors rate limit" (`Float 2.5) ;
-    set "errors burst" (`Int 7) ;
-    let doc, _ = of_simulation a in
-    let b = Simulation.make ~realtime:false "errors-b" in
-    assert_equal ~printer:dump [] (to_simulation b (of_string (to_string doc))) ;
-    assert_equal ~printer:dump (`Float 2.5) (says b "r" "errors rate limit") ;
-    assert_equal ~printer:dump (`Int 7) (says b "r" "errors burst")
+    List.iter (fun (type_, path) ->
+        let a = Simulation.make ~realtime:false "errors-a" in
+        ignore (Device.make_from_params type_ ~parent:a.root "d" []) ;
+        let r = Option.get (Widget.find_within a.root path) in
+        let set name v =
+            let p = List.find (fun (p : Widget.property) -> p.name = name)
+                              r.properties in
+            Option.get p.setter v in
+        set "errors rate limit" (`Float 2.5) ;
+        set "errors burst" (`Int 7) ;
+        let doc, _ = of_simulation a in
+        let b = Simulation.make ~realtime:false "errors-b" in
+        assert_equal ~printer:dump []
+            (to_simulation b (of_string (to_string doc))) ;
+        assert_equal ~printer:dump (`Float 2.5) (says b path "errors rate limit") ;
+        assert_equal ~printer:dump (`Int 7) (says b path "errors burst")
+    ) [ "router", "d" ; "gateway", "d/router" ]
  *)
