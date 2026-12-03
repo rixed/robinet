@@ -2370,3 +2370,86 @@ let make_from_addrs
     assert_bool "black hole" (send "10.0.2.1" 100_000 < 100_000) ;
     assert_equal ~printer:identity ~msg:"nothing learnt" "" (pmtus h1)
  *)
+
+(* ICMP errors are limited in rate, whatever the IP version, but for those
+ * that path MTU discovery needs. *)
+(*$R make_from_addrs
+    let a = Ip.Addr.of_string and c = Ip.Cidr.of_string in
+    List.iter (fun (v6, src, dst) ->
+        let mac = Eth.Addr.random () in
+        let sim = Simulation.make ~realtime:false "router-errors-rate" in
+        let r =
+            make_from_addrs ~parent:sim.root
+                [| [ c "10.0.1.254/24", None ; c "2001:db8:1::fe/64", None ], mac ;
+                   [ c "10.0.2.254/24", None ; c "2001:db8:2::fe/64", None ],
+                   Eth.Addr.random () |] "r" in
+        let know_src () =
+            Eth.State.set_neighbor r.ifaces.(0).eth (Ip.Addr.to_bitstring (a src))
+                                   (Some (Eth.Addr.random ())) in
+        let set name v =
+            let p = List.find (fun (p : Widget.property) -> p.name = name)
+                              r.widget.properties in
+            Option.get p.setter v in
+        let errors = ref 0 in
+        r.ifaces.(0).trx =-> sink (fun bits ->
+            match Eth.Pdu.unpack bits with
+            | Error _ -> ()
+            | Ok eth ->
+                let bits = (eth.payload :> bitstring) in
+                if eth.proto = Arp.HwProto.ip4 then incr errors
+                else if eth.proto = Arp.HwProto.ip6 then
+                    match Ip6.Pdu.unpack bits with
+                    | Error _ -> ()
+                    | Ok ip ->
+                        match Icmp6.Pdu.unpack (ip.payload :> bitstring) with
+                        | Ok { payload = Err _ ; _ } -> incr errors
+                        | _ -> ()) ;
+        Simulation.run_startup sim ;
+        know_src () ;
+        (* How many errors [n] packets get, sent every [period] seconds: *)
+        let send ?(ttl=1) ?(len=8) ?(period=0.01) n =
+            errors := 0 ;
+            let payload = Bitstring.zeroes_bitstring (len * 8) in
+            let proto, ip =
+                if v6 then
+                    Arp.HwProto.ip6,
+                    Ip6.Pdu.(pack (make ~ttl Ip.Proto.udp (a src) (a dst) payload))
+                else
+                    Arp.HwProto.ip4,
+                    Ip.Pdu.(pack { (make ~ttl Ip.Proto.udp (a src) (a dst) payload)
+                                   with dont_frag = true }) in
+            let frame =
+                Eth.Pdu.(pack (make proto (Eth.Addr.random ()) mac ip)) in
+            for i = 1 to n do
+                Simulation.delay sim.root.power
+                    (Clock.Interval.sec (float_of_int i *. period))
+                    r.ifaces.(0).trx.out.write frame
+            done ;
+            Simulation.run sim false ;
+            !errors in
+        let limited () = Metric.Counter.get r.errors_rate_limited in
+        let printer = string_of_int in
+        assert_equal ~printer ~msg:"no limit by default" 200 (send 200) ;
+        assert_equal ~printer ~msg:"none counted" 0 (limited ()) ;
+        set "errors rate limit" (`Float 10.) ;
+        set "errors burst" (`Int 5) ;
+        let n = send 200 in
+        assert_bool (Printf.sprintf "burst + rate × duration, not %d" n)
+                    (abs (n - 25) <= 1) ;
+        assert_equal ~printer ~msg:"the others are counted" (200 - n) (limited ()) ;
+        set "errors rate limit" (`Float 0.5) ;
+        set "errors burst" (`Int 1) ;
+        let n = send ~period:0.1 100 in
+        assert_bool (Printf.sprintf "less than one per second, not %d" n)
+                    (abs (n - 6) <= 1) ;
+        set "errors rate limit" (`Float 0.) ;
+        assert_equal ~printer ~msg:"the burst only" 1 (send 3) ;
+        r.ifaces.(1).eth.mtu <- 1300 ;
+        assert_equal ~printer ~msg:"too big" 3 (send ~ttl:9 ~len:1400 3) ;
+        Simulation.power_down r.widget.power ;
+        Simulation.power_up r.widget.power ;
+        know_src () ;
+        assert_equal ~printer ~msg:"full when switched on" 1 (send 3)
+    ) [ false, "10.0.1.1", "10.0.2.1" ;
+        true, "2001:db8:1::1", "2001:db8:2::1" ]
+ *)
