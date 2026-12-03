@@ -87,8 +87,10 @@ let link_at_head t n =
     t.first <- n
 
 let promote t n =
-    unlink t n ;
-    link_at_head t n
+    if n <> t.first then (
+        unlink t n ;
+        link_at_head t n
+    )
 
 (*$R promote
     let oa = make_from_data [| 5;6;7 |] in
@@ -98,7 +100,11 @@ let promote t n =
     assert_equal ~printer:string_of_int ~msg:"promoted item should come first"
         6 (get oa (first oa)) ;
     assert_equal ~printer:string_of_int ~msg:"but last one should not change"
-        7 (get oa (last oa))
+        7 (get oa (last oa)) ;
+    let oa = make_from_data [| 5 |] in
+    promote oa 0 ;
+    assert_equal ~printer:dump ~msg:"a single item stays first and last"
+        (0, 0) (first oa, last oa)
  *)
 
 (* Overwrite the last entry with [x] and make it the new first entry: *)
