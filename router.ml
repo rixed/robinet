@@ -1229,6 +1229,7 @@ let make ~parent ?(own_power=true) ?(notify_errs=notify_always ())
        and the supply asks it in turn. The interfaces are none of the admin
        host's, so they are reset here. *)
     widget.power_up <- (fun () ->
+        Token_bucket.fill ~now:(Simulation.Widget.now widget) t.errors_bucket ;
         Array.iteri (fun n _ -> start_router_adverts t n) t.ifaces) ;
     widget.power_down <- (fun () ->
         Array.iter (fun iface ->
