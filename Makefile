@@ -9,6 +9,7 @@ LIB_SOURCES  = \
 	condvar.ml \
 	clock.ml \
 	metric.ml \
+	token_bucket.ml \
 	log.ml \
 	mark.ml \
 	tools.ml \
