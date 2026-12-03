@@ -510,7 +510,7 @@ under:
 | tap | | *none* |
 | policer | `""` | `max packets`, `max volume`, `max duration`, `max packet rate`, `max throughput`, `max syns`, `max syn rate`; the flags `max packets reached`, `max volume reached`, `max syns reached`, `expired` (which are only reset); and, read only, `start`, `packets`, `volume`, `syns`, `elapsed` |
 | firewall | `""` | `inside rules`, `outside rules`, `uninspectable`, `MAC` |
-| router | `""` | `routes`, `errors probability`, `errors delay`, `cut-through bytes`, `load balancing`, `buffer capacity`, `drop hop-by-hop`, `drop segment routing`, `drop IPv6 fragments` |
+| router | `""` | `routes`, `errors probability`, `errors delay`, `errors rate limit`, `errors burst`, `cut-through bytes`, `load balancing`, `buffer capacity`, `drop hop-by-hop`, `drop segment routing`, `drop IPv6 fragments` |
 | | `#0`… | *its interfaces*, and `link fragmentation`, `max queue delay`, `errors probability`, `errors delay`, `router advertisements`, `router lifetime`, `cur hop limit`, `reverse path filter` |
 | | `admin` | `hostname`, `search suffix`, `prefer IPv6` — the stack answering for all the router's addresses, whichever interface they arrive at |
 | gateway | `router`, `router/#0`, `router/#1` | *a router and its two interfaces* |
@@ -575,6 +575,11 @@ A router's interface also has its own `errors probability` and `errors delay`,
 1 and 0 unless set otherwise. An error about a packet that came in through
 that interface is reported with the product of the router's probability and
 the interface's, after the sum of both delays.
+
+A router's `errors rate limit`, `null` (no limit) unless set, is how many ICMP
+errors it sends per second, all interfaces together, `errors burst` (50) of
+them being allowed at once after a silence. *Fragmentation needed* and *packet
+too big* are not limited. `errors rate-limited` counts those not sent.
 
 A router's interface's `reverse path filter`, off unless set, silently drops
 the packets it receives unless the router's way back to their source leaves

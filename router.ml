@@ -438,6 +438,11 @@ type t = {         ifaces : iface array ;
             mutable table : Table.t ;
              (** How diligently to report errors with ICMP *)
               notify_errs : icmp_probability ;
+             (** Limits the rate of those errors, but for the [Too_big] ones
+              * that path MTU discovery relies on: *)
+            errors_bucket : Token_bucket.t ;
+             (** Count the errors not sent for being beyond that limit *)
+      errors_rate_limited : Metric.Counter.t ;
            (** The router's own IP stack, answering for all its addresses
             * whichever port they arrive at, and emitting through routing: *)
                     admin : Host.t ;
@@ -826,6 +831,16 @@ let holder t n dst =
             else loop (m + 1) in
         loop 0
 
+(* Whether the rate limit lets [err] be reported, which takes a token: *)
+let within_rate_limit t err =
+    match err with
+    | Too_big _ -> true
+    | No_route | Unresolved | Expired ->
+        let now = Simulation.Widget.now t.widget in
+        let ok = Token_bucket.take ~now t.errors_bucket in
+        if not ok then Metric.Counter.inc t.errors_rate_limited ~now ;
+        ok
+
 (* Report [err] about [p], received at interface [n], from the address of
  * that interface [p]'s source is reached from. Sending performs routing
  * again. *)
@@ -838,7 +853,8 @@ let rec maybe_send_icmp t n p err =
         let iface_errs = t.ifaces.(n).notify_errs in
         if (match p with V6 ip -> may_report_v6 err ip | V4 _ -> true) &&
            Random.float 1. <
-           t.notify_errs.probability *. iface_errs.probability then
+           t.notify_errs.probability *. iface_errs.probability &&
+           within_rate_limit t err then
             let delay =
                 jitter 0.1 (t.notify_errs.delay +. iface_errs.delay) in
             let bits =
@@ -1195,6 +1211,9 @@ let make ~parent ?(own_power=true) ?(notify_errs=notify_always ())
     let admin = make_admin ~parent:widget name (fun bits -> !to_route bits) in
     let t = { ifaces ; routes ; table = Table.make routes ;
               widget ; notify_errs ; admin ;
+              errors_bucket =
+                Token_bucket.make ~now:(Simulation.Widget.now widget) None 50. ;
+              errors_rate_limited = Metric.Counter.make () ;
               held = Array.make num_ifaces [] ;
               can_forward_after ; load_balancing ; lb_cursor = 0 ;
               buffer_capacity ; buffered ; refresh_pending = false ;
@@ -1241,6 +1260,25 @@ let make ~parent ?(own_power=true) ?(notify_errs=notify_always ())
             ~descr:"Report ICMP errors after that delay."
             ~getter:(fun () -> `Float t.notify_errs.delay)
             ~setter:(fun v -> t.notify_errs.delay <- to_float v) ;
+        property "errors rate limit" ~kind:(optional Float) ~units:"errors/s"
+            ~descr:"How many ICMP errors may be sent per second, beyond which \
+                    they are not (unset, no limit). Those about packets too \
+                    big for the next hop are not limited."
+            ~getter:(fun () ->
+                json_of_optional (fun r -> `Float r) t.errors_bucket.rate)
+            ~setter:(fun v ->
+                Token_bucket.set ~now:(Simulation.Widget.now widget) t.errors_bucket
+                    (to_option (to_float_range ~min:0.) v) t.errors_bucket.burst) ;
+        property "errors burst" ~kind:Int
+            ~descr:"How many ICMP errors may be sent at once, after a silence, \
+                    when their rate is limited."
+            ~getter:(fun () -> `Int (int_of_float t.errors_bucket.burst))
+            ~setter:(fun v ->
+                Token_bucket.set ~now:(Simulation.Widget.now widget) t.errors_bucket
+                    t.errors_bucket.rate (float_of_int (to_int_range ~min:1 v))) ;
+        metric_property "errors rate-limited"
+            ~descr:"Number of ICMP errors not sent for being beyond the rate limit."
+            (Metric.Counter.T t.errors_rate_limited) ;
         property "routes" ~kind:(list (Route.kind num_ifaces))
             ~descr:"The routing table"
             ~getter:(fun () ->
