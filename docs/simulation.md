@@ -273,7 +273,7 @@ A limit on a total (packets, volume, duration), once reached, drops everything
 until its flag (`max packets reached`, `max volume reached`, `expired`) is
 reset to false, which starts its count again (the duration from then, or from
 the next packet). A limit on a rate drops what goes beyond it, a second's worth
-being allowed at once. The limits on SYNs (TCP SYNs without ACK, that open
+(at least one packet or SYN) being allowed at once. The limits on SYNs (TCP SYNs without ACK, that open
 connections, over IPv4 or IPv6, VLAN-tagged or not) work the same, but drop
 only SYNs: `max syns`, once reached, drops them until `max syns reached` is
 reset. The `dropped` metric counts what was dropped, by the limit that dropped

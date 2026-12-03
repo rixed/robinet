@@ -23,10 +23,10 @@
    Limits on totals (packets, volume, duration) once reached drop everything,
    until their flag is reset, which restarts their count. Limits on rates
    (packets per second, bytes per second) drop what goes beyond them, with a
-   token bucket that holds a second's worth. The limits on SYNs (TCP SYN
-   without ACK, that open connections), a total and a rate, work the same but
-   drop only SYNs. The duration counts from the power-on, or from the first
-   packet. Switched off, it passes nothing. *)
+   token bucket that holds a second's worth, and at least one token. The limits
+   on SYNs (TCP SYN without ACK, that open connections), a total and a rate,
+   work the same but drop only SYNs. The duration counts from the power-on, or
+   from the first packet. Switched off, it passes nothing. *)
 open Batteries
 open Bitstring
 open SimTypes
@@ -56,12 +56,11 @@ let start_of_int = function 0 -> At_power_on | _ -> At_first_packet
 
 let int_of_start = function At_power_on -> 0 | At_first_packet -> 1
 
-(* A token bucket of [rate] per second, holding a second's worth, with its
- * remaining tokens: *)
-type bucket =
-    { mutable rate : float option ;
-      mutable last : Time.t ;
-      mutable tokens : float }
+(* A second's worth, and at least one token, without which rates below one per
+ * second would let nothing pass. A rate of 0 does let nothing pass: *)
+let burst_of_rate = function
+    | None | Some 0. -> 0.
+    | Some rate -> Float.max 1. rate
 
 type t =
     { widget : Widget.t ;
@@ -84,9 +83,9 @@ type t =
       mutable timer_gen : int ;
       mutable max_syns : int option ;
       mutable syns : int ;
-      packet_rate : bucket ;
-      throughput : bucket ;
-      syn_rate : bucket ;
+      packet_rate : Token_bucket.t ;
+      throughput : Token_bucket.t ;
+      syn_rate : Token_bucket.t ;
       (* The limits that are dropping: for the totals until reset, for the
        * rates until their bucket is full again: *)
       mutable dropping : limit list ;
@@ -148,19 +147,9 @@ let reset t limit =
 
 (* Refills [b], the bucket of [limit], which stops dropping once full: *)
 let refill t b limit =
-    Option.may (fun rate ->
-        let now = now t in
-        let elapsed = Interval.to_secs (Time.diff now b.last) in
-        b.tokens <- Float.min rate (b.tokens +. elapsed *. rate) ;
-        b.last <- now ;
-        if b.tokens >= rate then t.dropping <- List.filter ((<>) limit) t.dropping
-    ) b.rate
-
-(* Whether [b] has [n] tokens; without a rate, it has: *)
-let has b n = b.rate = None || b.tokens >= n
-
-let spend b n =
-    if b.rate <> None then b.tokens <- b.tokens -. n
+    Token_bucket.refill ~now:(now t) b ;
+    if Token_bucket.is_full b then
+        t.dropping <- List.filter ((<>) limit) t.dropping
 
 (* Whether that frame opens a TCP connection (SYN without ACK), over IPv4 or
  * IPv6, with VLAN tags or not: *)
@@ -194,9 +183,7 @@ let is_syn bits =
     | Error _ -> false
 
 let set_rate t b rate =
-    b.rate <- rate ;
-    b.last <- now t ;
-    b.tokens <- rate |? 0.
+    Token_bucket.set ~now:(now t) b rate (burst_of_rate rate)
 
 (** Lifts every limit, for all that follows to pass: *)
 let lift_limits t =
@@ -226,13 +213,13 @@ let limit_for t len syn =
         else if beyond t.max_volume (t.volume + int_of_float len) then Some Max_volume
         else if syn && (List.mem Max_syns t.dropping ||
                         beyond t.max_syns (t.syns + 1)) then Some Max_syns
-        else if not (has t.packet_rate 1.) then Some Max_packet_rate
-        else if not (has t.throughput len) then Some Max_throughput
-        else if not (has t.syn_rate syns) then Some Max_syn_rate
+        else if not (Token_bucket.has t.packet_rate 1.) then Some Max_packet_rate
+        else if not (Token_bucket.has t.throughput len) then Some Max_throughput
+        else if not (Token_bucket.has t.syn_rate syns) then Some Max_syn_rate
         else (
-            spend t.packet_rate 1. ;
-            spend t.throughput len ;
-            spend t.syn_rate syns ;
+            Token_bucket.spend t.packet_rate 1. ;
+            Token_bucket.spend t.throughput len ;
+            Token_bucket.spend t.syn_rate syns ;
             None)
 
 let police t bits =
@@ -259,7 +246,9 @@ let make ~parent ?location ?(start=At_power_on) ?max_packets ?max_volume
     let widget =
         Widget.make ~parent ?location ~device_type:"policer" ~own_power:true
                     name in
-    let bucket rate = { rate ; last = Time.beginning_of_time ; tokens = rate |? 0. } in
+    let bucket rate =
+        Token_bucket.make ~now:(Simulation.Widget.now widget) rate
+                          (burst_of_rate rate) in
     let t = { widget ; start ; on_limit ;
               forward = Array.make num_ports (false, ignore) ;
               peers = Array.make num_ports None ;
@@ -293,9 +282,8 @@ let make ~parent ?location ?(start=At_power_on) ?max_packets ?max_volume
         set_capabilities = (fun _ _ -> ())
     } ;
     widget.power_up <- (fun () ->
-        set_rate t t.packet_rate t.packet_rate.rate ;
-        set_rate t t.throughput t.throughput.rate ;
-        set_rate t t.syn_rate t.syn_rate.rate ;
+        List.iter (Token_bucket.fill ~now:(now t))
+            [ t.packet_rate ; t.throughput ; t.syn_rate ] ;
         match start with
         | At_power_on -> start_counting t
         | At_first_packet -> ()) ;
@@ -419,6 +407,11 @@ let make ~parent ?location ?(start=At_power_on) ?max_packets ?max_volume
     (frames ~max_packet_rate:100. ())
   "5.5ms:6 100.5ms:101 300ms:129 | max-throughput at 110ms" \
     (frames ~max_throughput:4600. ())
+  "5.5ms:1 100.5ms:1 300ms:1 | max-packet-rate at 1ms" \
+    (frames ~max_packet_rate:0.5 ())
+*)
+(*$T frames
+  String.starts_with (frames ~max_packet_rate:0. ()) "5.5ms:0 100.5ms:0 300ms:0"
 *)
 (* [tcp_frame ?vlan ?v6 ~syn ~ack ()] is a frame of a TCP segment with these
  * flags: *)
